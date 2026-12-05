@@ -2024,7 +2024,7 @@
   function xzReAnswer(chId, msg) {
     var ms = chatSession.messages; if (ms.length < 2) return false;
     var a2 = ms[ms.length - 1], u2 = ms[ms.length - 2];
-    if (a2.role !== "ai" || a2.pending || u2.role !== "user") return false;
+    if (a2.role !== "ai" || a2.pending || a2.live || u2.role !== "user") return false;
     ms.splice(ms.length - 2, 2); if (msg) uiToast(msg);
     var ta = qs("#chatIn"); if (!ta) return false; ta.value = u2.text; sendChat(chId); return true;
   }
@@ -2104,6 +2104,10 @@
     chatSession.messages.forEach(function (m, mi) {
       if (m.role === "user") {
         html += '<div class="msg user">' + esc(m.text) + '</div>';
+        return;
+      }
+      if (m.live) {
+        html += '<div class="msg ai" data-live="1"><div class="msg-body">' + mdToHtml(m.text) + '</div></div>';
         return;
       }
       if (m.pending) {
@@ -2265,10 +2269,38 @@
     saveUser();
   }
 
+var STREAM_OK = typeof ReadableStream === 'function' && typeof TextDecoder === 'function' && typeof Response !== 'undefined' && !!Response.prototype && ('body' in Response.prototype) && typeof AbortController === 'function' && typeof fetch === 'function';
+var CHAT_AC = null, CHAT_GONE = false, xzLiveBusy = false;
+try { window.addEventListener('pagehide', function () { CHAT_GONE = true; try { if (CHAT_AC) { CHAT_AC.abort(); } } catch (e) {} }); window.addEventListener('pageshow', function () { CHAT_GONE = false; }); } catch (e) {}
+function readSSE(res, onDelta, idleMs, ac) {
+  var rd = res.body.getReader(), dec = new TextDecoder('utf-8'), buf = '', out = '', stop = '', err = '', cut = false, idle = 0, fin = false;
+  function arm() { clearTimeout(idle); idle = setTimeout(function () { cut = true; try { ac.abort(); } catch (e) {} }, idleMs); }
+  function eat(blk) {
+    blk.split(/\r?\n/).forEach(function (line) {
+      if (line.indexOf('data:') !== 0) { return; }
+      var j; try { j = JSON.parse(line.slice(5).replace(/^\s+/, '')); } catch (e) { return; } if (!j) { return; }
+      if (j.type === 'content_block_delta' && j.delta && j.delta.type === 'text_delta' && j.delta.text) { out += j.delta.text; try { onDelta(out); } catch (e) {} }
+      else if (j.type === 'message_delta' && j.delta && j.delta.stop_reason) { stop = j.delta.stop_reason; fin = true; }
+      else if (j.type === 'message_stop') { fin = true; }
+      else if (j.type === 'error') { err = (j.error && j.error.message) || 'stream error'; }
+    });
+  }
+  arm();
+  function pump() {
+    return rd.read().then(function (x) {
+      if (x.done) { return; }
+      arm(); buf += dec.decode(x.value, { stream: true });
+      var k; while ((k = buf.search(/\r?\n\r?\n/)) >= 0) { var blk = buf.slice(0, k); buf = buf.slice(k).replace(/^\r?\n\r?\n/, ''); eat(blk); }
+      return pump();
+    });
+  }
+  return pump().then(function () { if (buf.replace(/\s+/g, '')) { eat(buf); } }, function () { cut = true; }).then(function () { clearTimeout(idle); if (out && !fin) { cut = true; } return { out: out, stop: stop, err: err, cut: cut }; });   /* 沒收到結尾事件就斷了：當作被截斷 */
+}
+  window.UPD321_BUSY = (function (prev) { return function () { return !!xzLiveBusy || (typeof prev === "function" && !!prev()); }; })(window.UPD321_BUSY);
   function sendChat(chId) {
     var ta = qs("#chatIn");
     var text = (ta.value || "").trim();
-    if (!text) return;
+    if (!text || xzLiveBusy) return;
     try { XZ2.collapse(); } catch (e) { }
     chatSession.messages.push({ role: "user", text: text, id: newMsgId() });
     if (crisisHit(text)) chatSession.messages.push({ role: "ai", text: crisisCard(), id: newMsgId(), crisis: true, ok: true });
@@ -2300,43 +2332,82 @@
     }
     function finish(text) {
       var idx = findMsgIdxById(thinkingId);
+      xzLiveBusy = false; clearTimeout(lTmr); lTmr = 0;
       if (idx >= 0) chatSession.messages[idx] = { role: "ai", text: text || (state.lang === "en" ? "(no reply)" : "（沒有收到回覆）"), id: thinkingId, ok: !!text };
       renderCompanion(qs("#view"), chId);
       var log2 = qs("#chatlog"); if (log2) log2.scrollTop = log2.scrollHeight;
     }
     function failed() {
-      var idx2 = findMsgIdxById(thinkingId);
+      var idx2 = findMsgIdxById(thinkingId); xzLiveBusy = false; clearTimeout(lTmr); lTmr = 0;
       if (idx2 >= 0) chatSession.messages[idx2] = { role: "ai", text: (state.lang === "en" ? "Connection error. Please try again." : "連線發生問題，請稍後再試。"), id: thinkingId };
       renderCompanion(qs("#view"), chId);
     }
     // 回答被字數上限截斷（stop_reason=max_tokens 或沒有結束標點）時自動接著問，最多再接 4 次
     var acc = "";
-    (function round(k) {
+    var lTmr = 0;
+    (function round(k, ns) {
       var ms = baseMsgs.slice();
       if (k) { ms.push({ role: "assistant", content: acc }); ms.push({ role: "user", content: tx("xzGoOn") }); }
       var payload = { model: "claude-sonnet-4-6", max_tokens: XZ2.maxTokens(), system: companionSystemPrompt(chId), messages: ms };
+      var useLive = STREAM_OK && !ns, base0 = k ? acc : "", sFirst = true;
+      if (useLive) payload.stream = true;
       var xzAbort = null, xzTm = null;
       try { if (window.AbortController) { xzAbort = new AbortController(); xzTm = setTimeout(function () { try { xzAbort.abort(); } catch (e) { } }, 120000); } } catch (e) { }   /* rf1105：請求逾時 */
+      CHAT_AC = xzAbort;
+      /* 邊收邊顯示（-st1205）：第一個字到才整頁重畫一次，之後只更新這一則內文（約每 0.1 秒）；串流中沒有操作列與追問 */
+      function onPart(t) {
+        var full = base0 ? xzJoin(base0, t) : t, idx = findMsgIdxById(thinkingId);
+        if (idx < 0) return;
+        if (sFirst) {
+          sFirst = false;
+          if (!chatSession.messages[idx].live) {
+            chatSession.messages[idx] = { role: "ai", text: full, id: thinkingId, live: true };
+            renderCompanion(qs("#view"), chId);
+            setTimeout(function () { try { var nd = qs("#chatlog .msg.ai[data-live]"); if (nd) nd.scrollIntoView({ block: "start" }); } catch (e) { } }, 60);
+            return;
+          }
+        }
+        chatSession.messages[idx].text = full;
+        if (!lTmr) lTmr = setTimeout(function () { lTmr = 0; var i2 = findMsgIdxById(thinkingId), el = qs("#chatlog .msg.ai[data-live] .msg-body"); if (i2 >= 0 && el) el.innerHTML = mdToHtml(chatSession.messages[i2].text); }, 100);
+      }
+      var usedSse = false;
       fetch(XIAOZHI_ENDPOINT, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
         signal: xzAbort ? xzAbort.signal : undefined,
       }).then(function (r) {
+        if (!r.ok) { if (xzTm) clearTimeout(xzTm); throw new Error("proxy error " + r.status); }
+        var ct = (r.headers && r.headers.get && r.headers.get("content-type")) || "";
+        if (useLive && /text\/event-stream/i.test(ct) && r.body && r.body.getReader && xzAbort) {
+          if (xzTm) clearTimeout(xzTm);   /* 已經開始收字，改由「閒置 30 秒」把關 */
+          xzLiveBusy = true; usedSse = true;
+          return readSSE(r, onPart, 30000, xzAbort).then(function (g) { return { __sse: g }; });
+        }
         if (xzTm) clearTimeout(xzTm);
-        if (!r.ok) throw new Error("proxy error " + r.status);
         return r.json();
       }).then(function (data) {
+        CHAT_AC = null;
+        if (data && data.__sse) {
+          var g = data.__sse, o = String(g.out || "").replace(/^\s+|\s+$/g, "");
+          if (!o) { round(k, true); return; }   /* 空串流：改用非串流再試一次 */
+          if (CHAT_GONE) { acc = k ? xzJoin(acc, o) : o; finish(acc); return; }
+          data = { content: [{ type: "text", text: o }], stop_reason: (g.cut || g.err) ? "max_tokens" : (g.stop || "") };   /* 中途斷線：當作被截斷，交給「接著寫完」 */
+        }
+        clearTimeout(lTmr); lTmr = 0;
         var reply = extractReplyText(data);
         if (!reply) { if (acc) finish(acc); else finish(""); return; }
         acc = k ? xzJoin(acc, reply) : reply;
         if (k < 4 && xzCutOff(data, acc)) {
           var idx3 = findMsgIdxById(thinkingId);
-          if (idx3 >= 0) { chatSession.messages[idx3].text = acc + " …"; renderCompanion(qs("#view"), chId); }
+          if (idx3 >= 0) {
+            if (usedSse) { chatSession.messages[idx3].text = acc; var el3 = qs("#chatlog .msg.ai[data-live] .msg-body"); if (el3) el3.innerHTML = mdToHtml(acc); }
+            else { chatSession.messages[idx3].text = acc + " …"; renderCompanion(qs("#view"), chId); }
+          }
           round(k + 1); return;
         }
         finish(acc);
-      }).catch(function (err) { if (acc) finish(acc); else failed(); });
+      }).catch(function (err) { CHAT_AC = null; if (acc) finish(acc); else failed(); });
     })(0);
   }
 
