@@ -204,7 +204,7 @@
       { id: "brian", voice: "en-US-BrianNeural", label: "Brian" },
     ],
   };
-  var TTS_VOICE_DEFAULT = { zh: "yunjhe", zs: "yunfan", en: "andrew" };
+  var TTS_VOICE_DEFAULT = { zh: "xiaochen", zs: "xiaochen", en: "andrew" };   /* 繁、簡中文預設朗讀聲音：曉辰 */
 
   // ---------------------------------------------------------------
   // Highlight colors — picked from the "顏色" swatch row inside the reflection sheet, stored
